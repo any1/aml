@@ -275,9 +275,15 @@ int aml_start_idle(struct aml*, struct aml_idle*);
  *
  * This decreases the reference count on a handler object.
  *
- * The callback or done function will not be run after this is called. However,
- * for aml_work, the work function may already be executing and it will be
- * allowed to complete.
+ * When called from outside the object's own callback, this blocks until any
+ * in-flight event-loop dispatch callback (handler, timer, ticker, signal,
+ * idle, or aml_work done_fn) finishes, and guarantees no further dispatch
+ * callback will run after this returns unless restarted. Callers must not
+ * hold a mutex across aml_stop() that the callback itself acquires.
+ *
+ * Calling aml_stop() on an object from within its own callback does not
+ * block. For aml_work, the worker thread's work_fn is not synchronized and
+ * may continue executing until completion.
  *
  * Returns: 0 on success, -1 if the handler is already stopped.
  */

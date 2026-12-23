@@ -69,6 +69,9 @@ struct aml_obj {
 
 	void* backend_data;
 
+	bool in_dispatch;
+	pthread_t dispatch_owner;
+
 	LIST_ENTRY(aml_obj) link;
 	TAILQ_ENTRY(aml_obj) event_link;
 };
@@ -123,6 +126,8 @@ struct aml_work {
 struct aml_idle {
 	struct aml_obj obj;
 
+	uint64_t visited_seq;
+
 	LIST_ENTRY(aml_idle) link;
 };
 
@@ -145,9 +150,12 @@ struct aml {
 	pthread_mutex_t timer_list_mutex;
 
 	struct aml_idle_list idle_list;
+	uint64_t idle_seq;
 
 	struct aml_obj_queue event_queue;
 	pthread_mutex_t event_queue_mutex;
+
+	pthread_cond_t dispatch_cond;
 
 	bool have_thread_pool;
 };
@@ -460,6 +468,7 @@ struct aml* aml_new(void)
 	pthread_mutex_init(&self->event_queue_mutex, NULL);
 	pthread_mutex_init(&self->obj_list_mutex, NULL);
 	pthread_mutex_init(&self->timer_list_mutex, NULL);
+	pthread_cond_init(&self->dispatch_cond, NULL);
 
 	memcpy(&self->backend, &implementation, sizeof(self->backend));
 
@@ -698,6 +707,58 @@ static int aml__obj_try_remove(struct aml* self, void* obj)
 	return rc;
 }
 
+static bool aml__dispatch_begin(struct aml* self, struct aml_obj* obj)
+{
+	bool started;
+
+	pthread_mutex_lock(&self->obj_list_mutex);
+
+	started = !obj->in_dispatch &&
+		aml__obj_is_started_unlocked(self, obj);
+	if (started) {
+		aml_obj_ref(obj);
+		obj->in_dispatch = true;
+		obj->dispatch_owner = pthread_self();
+	}
+
+	pthread_mutex_unlock(&self->obj_list_mutex);
+
+	return started;
+}
+
+static void aml__dispatch_end(struct aml* self, struct aml_obj* obj)
+{
+	pthread_mutex_lock(&self->obj_list_mutex);
+
+	obj->in_dispatch = false;
+	pthread_cond_broadcast(&self->dispatch_cond);
+
+	pthread_mutex_unlock(&self->obj_list_mutex);
+
+	aml_obj_unref(obj);
+}
+
+/* The wait is skipped when stopping from within the object's own callback,
+ * otherwise aml_stop() would deadlock on itself.
+ */
+static bool aml__wait_for_dispatch(struct aml* self, struct aml_obj* obj)
+{
+	bool waited = false;
+
+	pthread_mutex_lock(&self->obj_list_mutex);
+
+	while (obj->in_dispatch &&
+			!pthread_equal(obj->dispatch_owner, pthread_self())) {
+		pthread_cond_wait(&self->dispatch_cond,
+				&self->obj_list_mutex);
+		waited = true;
+	}
+
+	pthread_mutex_unlock(&self->obj_list_mutex);
+
+	return waited;
+}
+
 static int aml__start_handler(struct aml* self, struct aml_handler* handler)
 {
 	if (aml__add_fd(self, handler) < 0)
@@ -743,7 +804,10 @@ static int aml__start_work(struct aml* self, struct aml_work* work)
 
 static int aml__start_idle(struct aml* self, struct aml_idle* idle)
 {
+	pthread_mutex_lock(&self->obj_list_mutex);
+	idle->visited_seq = self->idle_seq;
 	LIST_INSERT_HEAD(&self->idle_list, idle, link);
+	pthread_mutex_unlock(&self->obj_list_mutex);
 	return 0;
 }
 
@@ -808,7 +872,9 @@ static int aml__stop_work(struct aml* self, struct aml_work* work)
 
 static int aml__stop_idle(struct aml* self, struct aml_idle* idle)
 {
+	pthread_mutex_lock(&self->obj_list_mutex);
 	LIST_REMOVE(idle, link);
+	pthread_mutex_unlock(&self->obj_list_mutex);
 	return 0;
 }
 
@@ -835,8 +901,10 @@ static int aml_stop_obj(struct aml* self, struct aml_obj* obj)
 {
 	aml_obj_ref(obj);
 
-	if (aml__obj_try_remove(self, obj) >= 0)
-		aml__stop_unchecked(self, obj);
+	do {
+		if (aml__obj_try_remove(self, obj) >= 0)
+			aml__stop_unchecked(self, obj);
+	} while (aml__wait_for_dispatch(self, obj));
 
 	aml_obj_unref(obj);
 
@@ -907,14 +975,46 @@ static bool aml__handle_timeout(struct aml* self, uint64_t now)
 	return true;
 }
 
-static void aml__handle_idle(struct aml* self)
+static struct aml_idle* aml__next_idle_dispatch(struct aml* self, uint64_t seq)
 {
 	struct aml_idle* idle;
-	struct aml_idle* tmp;
 
-	LIST_FOREACH_SAFE(idle, &self->idle_list, link, tmp)
-		if (idle->obj.cb && aml_is_started(self, idle))
+	pthread_mutex_lock(&self->obj_list_mutex);
+
+	LIST_FOREACH(idle, &self->idle_list, link) {
+		struct aml_obj* obj = &idle->obj;
+
+		if (idle->visited_seq == seq || obj->in_dispatch)
+			continue;
+
+		if (!aml__obj_is_started_unlocked(self, obj))
+			continue;
+
+		idle->visited_seq = seq;
+		aml_obj_ref(obj);
+		obj->in_dispatch = true;
+		obj->dispatch_owner = pthread_self();
+		pthread_mutex_unlock(&self->obj_list_mutex);
+		return idle;
+	}
+
+	pthread_mutex_unlock(&self->obj_list_mutex);
+	return NULL;
+}
+
+static void aml__handle_idle(struct aml* self)
+{
+	pthread_mutex_lock(&self->obj_list_mutex);
+	uint64_t seq = ++self->idle_seq;
+	pthread_mutex_unlock(&self->obj_list_mutex);
+
+	struct aml_idle* idle;
+	while ((idle = aml__next_idle_dispatch(self, seq)) != NULL) {
+		if (idle->obj.cb)
 			idle->obj.cb(idle);
+
+		aml__dispatch_end(self, &idle->obj);
+	}
 }
 
 static void aml__handle_event(struct aml* self, struct aml_obj* obj)
@@ -924,7 +1024,7 @@ static void aml__handle_event(struct aml* self, struct aml_obj* obj)
 	 */
 	aml_obj_ref(obj);
 
-	if (aml_is_obj_started(self, obj)) {
+	if (aml__dispatch_begin(self, obj)) {
 		/* Single-shot objects must be stopped before the callback so
 		 * that they can be restarted from within the callback.
 		 */
@@ -933,6 +1033,8 @@ static void aml__handle_event(struct aml* self, struct aml_obj* obj)
 
 		if (obj->cb)
 			obj->cb(obj);
+
+		aml__dispatch_end(self, obj);
 	}
 
 	if (obj->type == AML_OBJ_HANDLER) {
@@ -1036,6 +1138,7 @@ static void aml__free(struct aml* self)
 		aml_obj_unref(obj);
 	}
 
+	pthread_cond_destroy(&self->dispatch_cond);
 	pthread_mutex_destroy(&self->timer_list_mutex);
 	pthread_mutex_destroy(&self->obj_list_mutex);
 	pthread_mutex_destroy(&self->event_queue_mutex);
